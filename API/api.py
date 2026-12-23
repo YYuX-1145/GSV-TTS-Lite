@@ -64,7 +64,7 @@ async def lifespan(app):
     sovits_cache = ModelCache(tts.sovits_models, tts.unload_sovits_model, config.max_sovits_models)
     if config.use_asr:
         try:
-            import torch
+            from gsv_tts.Config import asr_model_kwargs
             from huggingface_hub import snapshot_download
             from qwen_asr import Qwen3ASRModel
 
@@ -73,9 +73,8 @@ async def lifespan(app):
                 snapshot_download("Qwen/Qwen3-ASR-0.6B", local_dir=str(path))
             asr = Qwen3ASRModel.from_pretrained(
                 str(path),
-                dtype=torch.bfloat16,
-                device_map="cuda:0",
                 local_files_only=True,
+                **asr_model_kwargs(),
             )
         except Exception:
             logging.exception("ASR initialization failed")
@@ -436,7 +435,7 @@ def arguments():
         "--use_asr",
         action="store_true",
     )
-    parser.add_argument("--use_flash_attn", action="store_true")
+    parser.add_argument("--use_flash_attn", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--use_torch_compile", action="store_true")
     parser.add_argument("--use_bert", action="store_true")
     parser.add_argument("--use_jieba_fast", action="store_true")

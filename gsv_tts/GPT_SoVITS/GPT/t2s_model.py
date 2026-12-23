@@ -229,8 +229,8 @@ class Text2SemanticDecoder(BatchedInference, nn.Module):
                                 for btz in self.cuda_graph_buckets 
                                     for seqlen in self.cuda_graph_buckets[btz])
             max_numel = self.num_layers * max_elem * self.model_dim
-            k_cache_root = torch.empty(max_numel, dtype=dtype, device=device)
-            v_cache_root = torch.empty(max_numel, dtype=dtype, device=device)
+            k_cache_root = torch.zeros(max_numel, dtype=dtype, device=device)
+            v_cache_root = torch.zeros(max_numel, dtype=dtype, device=device)
             decode_attn_mask_root = torch.zeros(max_elem * self.num_head, dtype=torch.bool, device=device)
 
             KV_CACHE_LEN = torch.zeros((max_btz,), dtype=torch.int64, device=device)

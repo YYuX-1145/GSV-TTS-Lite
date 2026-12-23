@@ -57,6 +57,32 @@
 为了便于开发者集成，**GSV-TTS-Lite** 大幅精简了代码架构，并已作为 `gsv-tts-lite` 库发布至 PyPI，支持通过 `pip` 一键安装。
 
 目前支持的语言有 **中日英**，支持的模型有 **V2**、**V2Pro**、**V2ProPlus**。
+
+## Windows 11 / AMD Ryzen AI 9 HX 470（Radeon 890M）
+
+本分支使用 PyTorch 的 ROCm 后端。PyTorch 仍使用 `cuda:0` 作为 HIP 设备名。启动时应看到 `AMD Radeon(TM) 890M Graphics`、`gfx1150` 和 `torch.float16`。
+
+实测为 64 位 Python 3.12、PyTorch 2.14.0 + ROCm 10.2.0、TorchVision 0.29.0、TorchAudio 2.11.0.3、triton-windows 3.8.0.post29。安装 AMD 版 PyTorch 时选用 `device-gfx1150`。不要安装原整合包的 cu128 FlashAttention 扩展。
+
+在整合包根目录执行下列命令，或使用现有的 Lite 启动脚本。首次请求会加载模型、编译并预热，后续请求可复用缓存。
+
+```powershell
+.\runtime\python.exe .\GSV-TTS-Lite\WebUI\web.py --models_dir .\GPT_SoVITS\pretrained_models --use_flash_attn --use_torch_compile
+```
+
+- WebUI 和 API 都接受单独的 `--use_flash_attn`。本机整合包默认选择 HX 470 调参版，启动日志中可见 `GPT attention: FlashAttention AMD Triton` 和实际加载路径。Python 调用可用 `TTS(use_torch_compile=True)`。
+- `--use_torch_compile` 编译 GPT 解码中注意力之后的投影、残差、LayerNorm 和 MLP。Windows 上的 gfx1150 使用 FlashAttention、FP16、隐藏维度 512、16 头时，单路单步解码还会编译 QKV 投影。Inductor 将这些线性层编译为矩阵向量乘法（GEMV），将 ReLU 融入 MLP 降维。没有新增手写内核。
+- HIP 路径不开启 `max_autotune`。上述单路配置用 `coordinate_descent_tuning` 开启矩阵乘法分解，用 `deterministic` 跳过归约内核的事件计时搜索，规避 [Windows HIP 事件时间戳问题](https://github.com/ROCm/rocm-systems/pull/13190)。浮点归约顺序可能影响舍入。启动前在 PowerShell 设置 `$env:GSV_ROCM_GEMV="0"` 可恢复原编译方式。去掉编译参数仍会重放 HIP 图。
+- 要改用 SDPA，WebUI 传 `--use_flash_attn false`，API 传 `--no-use_flash_attn`，Python 传 `use_flash_attn=False`。也可在启动前设置 `$env:FLASH_ATTENTION_TRITON_AMD_ENABLE = "FALSE"`。若还需要禁用实验性 SDPA，设置 `$env:TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = "0"`。
+- Windows ROCm 默认使用 `MIOPEN_FIND_MODE=FAST`，减少不同音频长度触发的卷积算法搜索。已有环境变量优先。
+- 运行设备选择与注意力测试可在 Lite 目录执行 `..\runtime\python.exe -m unittest discover -s tests -v`。
+
+### GPT FlashAttention AMD Triton 后端
+
+在 Windows 上使用 [FlashAttention 2.8.3.post2](https://pypi.org/project/flash-attn/2.8.3.post2/) 的 AMD Triton 实现，仅用于 FP16 GPT 解码。带掩码的预填充仍走 PyTorch SDPA。本机整合包包含两个可选版本。原版在 `runtime\optional\fa-triton`，本地调参版在 `runtime\optional\fa-triton-hx470`。调参版仅在单路、单步、16 头、每头 32 维、KV 容量 512 时设置 `BLOCK_N=16`、`SPLIT_K=8` 和 `num_warps_reduce=2`。其他形状保持原版参数。
+
+在 Windows 的 gfx1150 设备上，程序会从当前 Python 环境的 `optional\fa-triton-hx470` 目录加载调参版，无需手动设置环境变量。缺少组件、导入失败或使用 FP32 时自动选择 PyTorch SDPA。若首次内核编译失败，可按上方说明关闭 FA 后重新启动。
+
 ## 性能对比 (Performance)
 
 > [!NOTE]

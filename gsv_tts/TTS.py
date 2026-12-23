@@ -31,7 +31,7 @@ from .GPT_SoVITS.Featurizer import CNHubert, CNRoberta
 from .GPT_SoVITS.SV import ERes2Net
 from .GPT_SoVITS.G2P import text_to_phonemes
 from .Player import AudioQueue, AudioClip
-from .Config import Config, global_config
+from .Config import Config, enable_rocm_flash_attn, global_config, is_rocm
 from .GPT_SoVITS.G2P import Pause
 
 
@@ -43,7 +43,7 @@ class TTS:
         models_dir: str = None,
         device: str = None,
         dtype: str = None,
-        use_flash_attn: bool = False,
+        use_flash_attn: bool | None = None,
         use_bert: bool = False,
         use_jieba_fast: bool = False,
         always_load_cnhubert: bool = False,
@@ -59,8 +59,9 @@ class TTS:
             models_dir (str): The directory path containing the pretrained model files.
             device (str): The device to run the model on.
             dtype (str): The data type for model inference (e.g., "float16", "float32").
-            use_flash_attn (bool): Whether to enable Flash Attention for faster inference.
-            use_torch_compile (bool): Compile post-attention operations in GPT token decoding.
+            use_flash_attn (bool | None): Auto-select the bundled AMD backend on gfx1150.
+                Pass False to use PyTorch SDPA or True to request FlashAttention explicitly.
+            use_torch_compile (bool): Compile GPT post-attention and, on supported AMD GPUs, single-token QKV.
             use_bert (bool): Whether to use BERT for enhanced Chinese semantic understanding. If True, BERT is loaded at initialization.
             use_jieba_fast (bool): Whether to use jieba-fast for faster Chinese text segmentation. `jieba-fast` needs to be installed.
             always_load_cnhubert (bool): Whether to keep the CNHubert model loaded in VRAM. Set to True to accelerate Voice Conversion.
@@ -88,14 +89,33 @@ class TTS:
         self.models_dir = models_dir
         if global_config.models_dir is None: global_config.models_dir = models_dir
         if global_config.use_jieba_fast is None: global_config.use_jieba_fast = use_jieba_fast
-        if use_flash_attn:
+        if is_rocm(self.tts_config.device):
+            logging.info("AMD ROCm %s (HIP %s)", getattr(torch.version, "rocm", ""), torch.version.hip)
+            # Avoid exhaustive MIOpen searches for every new waveform length.
+            if os.name == "nt":
+                os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+            use_flash_attn = use_flash_attn is not False and enable_rocm_flash_attn(
+                self.tts_config.device, self.tts_config.dtype
+            )
+            if not use_flash_attn:
+                logging.info("GPT attention: PyTorch SDPA")
+            if use_torch_compile:
+                try:
+                    import triton
+                    logging.info("torch.compile with Triton %s", triton.__version__)
+                except (ImportError, OSError) as exc:
+                    logging.warning("Triton unavailable, using eager SDPA: %s", exc)
+                    use_torch_compile = False
+        elif torch.version.hip:
+            use_flash_attn = use_torch_compile = False
+        elif use_flash_attn:
             try:
                 import flash_attn
                 logging.info("Flash attention is available.")
             except ImportError:
                 use_flash_attn = False
                 logging.error("Flash attention is not available!")
-        self.tts_config.use_flash_attn = use_flash_attn
+        self.tts_config.use_flash_attn = bool(use_flash_attn)
         self.tts_config.use_torch_compile = use_torch_compile
         self.tts_config.gpt_cache = gpt_cache
         self.tts_config.sovits_cache = sovits_cache

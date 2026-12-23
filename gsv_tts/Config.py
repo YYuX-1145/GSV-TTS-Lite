@@ -1,11 +1,48 @@
 import logging
+import os
+import sys
+from pathlib import Path
+
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import sdpa_kernel, SDPBackend
 
 
+def is_rocm(device):
+    # PyTorch exposes HIP GPUs through the cuda device namespace.
+    return device.type == "cuda" and bool(torch.version.hip)
+
+
+def enable_rocm_flash_attn(device, dtype):
+    """Load the bundled FP16 decode backend only for the supported GPU."""
+    setting = os.environ.get("FLASH_ATTENTION_TRITON_AMD_ENABLE")
+    if dtype != torch.float16 or setting not in (None, "TRUE"):
+        return False
+
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    package_dir = Path(sys.prefix) / "optional" / "fa-triton-hx470"
+    if os.name == "nt" and arch == "gfx1150" and (package_dir / "flash_attn" / "__init__.py").is_file():
+        # Respect an explicitly selected package on PYTHONPATH. Avoid a system-wide .pth.
+        if str(package_dir) not in sys.path:
+            sys.path.append(str(package_dir))
+        os.environ.setdefault("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE")
+    elif setting is None:
+        return False
+
+    try:
+        import flash_attn
+        from flash_attn.flash_attn_interface import USE_TRITON_ROCM
+    except (ImportError, OSError) as exc:
+        logging.warning("FlashAttention AMD Triton unavailable: %s", exc)
+        return False
+    if not USE_TRITON_ROCM or not callable(getattr(flash_attn, "flash_attn_with_kvcache", None)):
+        return False
+    logging.info("GPT attention: FlashAttention AMD Triton (%s)", flash_attn.__file__)
+    return True
+
+
 def get_cuda_device_info(idx: int):
-    """获取 CUDA 设备信息"""
+    """获取 CUDA 或 ROCm 设备信息"""
     if not torch.cuda.is_available() or idx >= torch.cuda.device_count():
         return None
 
@@ -14,15 +51,18 @@ def get_cuda_device_info(idx: int):
     except Exception:
         return None
 
+    device = torch.device(f"cuda:{idx}")
+    mem_gb = props.total_memory / (1024**3)
+    if is_rocm(device):
+        logging.info("ROCm GPU %s: %s (%s)", idx, props.name, props.gcnArchName)
+        # SM versions only rank NVIDIA cards. Prefer more memory on HIP.
+        return device, torch.float16, 0.0, mem_gb
+
     name = props.name
     major, minor = props.major, props.minor
     sm_version = major + minor / 10.0
-    mem_gb = props.total_memory / (1024**3)
-
     if sm_version < 5.3:
         return None
-
-    device = torch.device(f"cuda:{idx}")
 
     # 针对旧架构或特殊系列强制使用 float32
     is_16_series = (major == 7 and minor == 5) and ("16" in name)
@@ -51,6 +91,16 @@ def get_mps_device_info():
         return None
 
 def choose_attention_backend(batch=1, heads=8, seq=128, head_dim=64, dtype=torch.float16):
+    if is_rocm(device):
+        # The decoder needs masked SDPA. Keep math available for unsupported shapes.
+        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        if os.name == "nt" and arch == "gfx1150":
+            enabled = os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+            if enabled == "0":
+                logging.info("ROCm SDPA: MATH")
+                return SDPBackend.MATH
+        logging.info("ROCm SDPA: EFFICIENT_ATTENTION with MATH fallback")
+        return [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
     if not torch.cuda.is_available():
         logging.info("SDPBackend: MATH")
         return SDPBackend.MATH
@@ -70,7 +120,7 @@ def choose_attention_backend(batch=1, heads=8, seq=128, head_dim=64, dtype=torch
                 with sdpa_kernel(backend):
                     F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
             return True
-        except:
+        except Exception:
             return False
 
     if is_usable(SDPBackend.CUDNN_ATTENTION):
@@ -115,12 +165,24 @@ if device is None:
     dtype = torch.float32  # CPU 使用 float32
 
 
+def asr_model_kwargs(use_flash_attn=False):
+    """Match the TTS device and reserve Qwen's CUDA extension for supported NVIDIA GPUs."""
+    kwargs = {"device_map": str(device), "dtype": dtype}
+    if device.type == "cuda" and not torch.version.hip and torch.cuda.get_device_capability(device)[0] >= 8:
+        kwargs["dtype"] = torch.bfloat16
+        if use_flash_attn:
+            from transformers.utils import is_flash_attn_2_available
+            if is_flash_attn_2_available():
+                kwargs["attn_implementation"] = "flash_attention_2"
+    return kwargs
+
+
 class Config:
     def __init__(self):
         self.dtype = dtype
         self.device = device
 
-        self.use_flash_attn = True
+        self.use_flash_attn = not bool(torch.version.hip)
         self.use_torch_compile = False
 
         self.gpt_cache = None

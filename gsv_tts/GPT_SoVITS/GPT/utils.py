@@ -12,11 +12,39 @@ def post_attention(block, attention, residual):
 @cache
 def compiled_post_attention():
     # The decoder captures the complete token step in its own CUDA graph.
+    # Keep HIP compilation out of the expensive NVIDIA autotuning path.
+    options = {"triton.cudagraphs": False}
+    if not torch.version.hip:
+        options.update(max_autotune=True, coordinate_descent_tuning=True)
     return torch.compile(
         post_attention,
         fullgraph=True,
         dynamic=False,
-        options={"triton.cudagraphs": False, "max_autotune": True, "coordinate_descent_tuning": True},
+        options=options,
+    )
+
+
+def _project_qkv(x, layer):
+    # Expose the one-row matrix multiply even when the bias is the last operation.
+    return torch.nn.functional.linear(x, layer.weight) + layer.bias
+
+
+@cache
+def compiled_gemv_decode():
+    # On gfx1150 these options lower all four linear layers to reductions.
+    # Coordinate descent enables mm decomposition. Deterministic reductions
+    # skip the HIP event-based parameter search (ROCm/rocm-systems#13190).
+    options = {
+        "triton.cudagraphs": False,
+        "keep_addmm_fused_for_half_dtypes": False,
+        "coordinate_descent_tuning": True,
+        "deterministic": True,
+    }
+    if not options.keys() <= set(torch._inductor.list_options()):
+        return None
+    return (
+        torch.compile(_project_qkv, fullgraph=True, dynamic=False, options=options),
+        torch.compile(post_attention, fullgraph=True, dynamic=False, options=options),
     )
 
 

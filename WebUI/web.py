@@ -5,7 +5,6 @@ import time
 import json
 import uuid
 import pickle
-import torch
 import logging
 import argparse
 import gradio as gr
@@ -587,10 +586,11 @@ if __name__ == "__main__":
     parser.add_argument("--gpt_cache_len", type=int, default=1024, help="GPT KV cache 上下文长度")
     parser.add_argument("--gpt_batch_size", type=int, default=8, help="GPT 最大并行推理大小")
     parser.add_argument("--use_bert", type=str2bool, default=True, help="使用BERT提升中文语义理解能力")
-    parser.add_argument("--use_flash_attn", type=str2bool, default=True, help="使用Flash Attn加速推理")
+    parser.add_argument("--use_flash_attn", nargs="?", const=True, type=str2bool, default=True,
+                        choices=(True, False), help="启用 FlashAttention，传 false 可关闭")
     parser.add_argument("--use_torch_compile", action="store_true")
     parser.add_argument("--use_asr", type=str2bool, default=False, help="使用ASR自动识别音频文本")
-    parser.add_argument("--models_dir", type=str, help="预训练模型目录")
+    parser.add_argument("--models_dir", type=Path, default=Path.home() / ".cache" / "gsv", help="预训练模型目录")
     parser.add_argument("--port", type=int, default=9881, help="Gradio 端口号")
     parser.add_argument("--share", action="store_true", help="是否开启公网分享")
     parser.add_argument("--gsv_root_dir", type=str, default=".", help="原版GSV根目录，用于自动扫描模型")
@@ -601,10 +601,10 @@ if __name__ == "__main__":
     PRESETS_DIR.mkdir(exist_ok=True)
     HISTORY_DIR.mkdir(exist_ok=True)
 
-    if args.models_dir is None:
-        args.models_dir = Path.home() / ".cache" / "gsv"
+    args.models_dir = args.models_dir.resolve()
 
     if args.use_asr:
+        from gsv_tts.Config import asr_model_kwargs
         from qwen_asr import Qwen3ASRModel
 
         local_model_path = args.models_dir / "qwen3_asr"
@@ -638,10 +638,8 @@ if __name__ == "__main__":
         print(f"🚀 正在加载 ASR 模型...")
         asr = Qwen3ASRModel.from_pretrained(
             str(local_model_path),  # 传入绝对路径字符串
-            dtype=torch.bfloat16,
-            device_map="cuda:0",
-            attn_implementation="flash_attention_2" if args.use_flash_attn else None,
-            local_files_only=True 
+            local_files_only=True,
+            **asr_model_kwargs(args.use_flash_attn),
         )
     else:
         asr = None

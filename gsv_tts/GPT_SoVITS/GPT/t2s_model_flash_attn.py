@@ -1,3 +1,4 @@
+import os
 from typing import List
 
 import torch
@@ -5,11 +6,11 @@ from torch import nn
 from flash_attn import flash_attn_with_kvcache
 from torch.nn import functional as F
 from torch.nn.attention import sdpa_kernel
-from ...Config import SDPBACKEND
+from ...Config import SDPBACKEND, is_rocm
 from tqdm import tqdm
 
 from .batched_inference import BatchedInference, select_bucket
-from .utils import compiled_post_attention, post_attention, sample
+from .utils import compiled_gemv_decode, compiled_post_attention, post_attention, sample
 from .embedding import SinePositionalEmbedding, TokenEmbedding
 
 
@@ -31,6 +32,7 @@ class T2SBlock(nn.Module):
             nn.Linear(hidden_dim * mlp_ratio, hidden_dim)
         )
         self.decode_post_attention = compiled_post_attention() if use_torch_compile else post_attention
+        self.single_decode = None
     
     def process_prompt(
         self,
@@ -52,7 +54,8 @@ class T2SBlock(nn.Module):
         with sdpa_kernel(SDPBACKEND):
             x = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask)
 
-        x = x.transpose(1, 2).view(B, L, self.hidden_dim)
+        # Masked SDPA can return a non-contiguous tensor on ROCm.
+        x = x.transpose(1, 2).reshape(B, L, self.hidden_dim)
         return post_attention(self, x, residual)
 
     def decode_next_token(
@@ -66,8 +69,13 @@ class T2SBlock(nn.Module):
 
         residual = x
         
-        qkv = self.qkv(x).view(B, L, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv.unbind(2)
+        if self.single_decode is not None and B == 1 and L == 1:
+            project_qkv, finish = self.single_decode
+            qkv = project_qkv(x, self.qkv)
+        else:
+            finish = self.decode_post_attention
+            qkv = self.qkv(x)
+        q, k, v = qkv.view(B, L, 3, self.num_heads, self.head_dim).unbind(2)
 
         # kv_cache shape [batch_size, kv_len, num_heads, head_dim/num_heads]
 
@@ -82,7 +90,7 @@ class T2SBlock(nn.Module):
         )
 
         x = x.view(B, L, self.hidden_dim)
-        return self.decode_post_attention(self, x, residual)
+        return finish(self, x, residual)
 
 
 class T2STransformer(nn.Module):
@@ -135,6 +143,7 @@ class Bucket:
 class Text2SemanticDecoder(BatchedInference, nn.Module):
     def __init__(self, config, *, use_torch_compile=False):
         super(Text2SemanticDecoder, self).__init__()
+        self.use_torch_compile = use_torch_compile
         self.model_dim = config["model"]["hidden_dim"]
         self.embedding_dim = config["model"]["embedding_dim"]
         self.num_head = config["model"]["head"]
@@ -187,6 +196,17 @@ class Text2SemanticDecoder(BatchedInference, nn.Module):
     
     @torch.inference_mode()
     def initialize_runtime(self, dtype, device, gpt_cache):
+        single_decode = None
+        if (
+            self.use_torch_compile and is_rocm(device) and os.name == "nt"
+            and dtype == torch.float16 and self.model_dim == 512 and self.num_head == 16
+            and os.getenv("GSV_ROCM_GEMV", "1") != "0"
+            and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx1150"
+        ):
+            single_decode = compiled_gemv_decode()
+        for block in self.t2s_transformer.blocks:
+            block.single_decode = single_decode
+
         self.ar_text_position.extend_pe(torch.tensor(0.0, dtype=dtype, device=device).expand(1, 4000))
         self.ar_audio_position.extend_pe(torch.tensor(0.0, dtype=dtype, device=device).expand(1, 4000))
 
